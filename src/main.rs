@@ -29,8 +29,8 @@ mod terminal_ut;
 use compositor::{MenuOptions, MenuState, Mode, Notice};
 use crossterm::ExecutableCommand;
 use crossterm::event::{
-    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyCode, KeyModifiers, MouseButton, MouseEvent,
-    MouseEventKind,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
+    MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Rect, Size};
@@ -146,15 +146,26 @@ fn run() -> Result<(), String> {
                 }
             }
             ws.tick_actions(Instant::now(), action_mode != workspace::ActionMode::Active).map_err(|e| e.to_string())?;
-            sync_mouse_capture(&mut ws, &mode, &mut mouse_state).map_err(|e| e.to_string())?;
+            sync_mouse_capture(&mut ws, matches!(&mode, Mode::Normal), &mut mouse_state).map_err(|e| e.to_string())?;
 
             if crossterm::event::poll(tick).map_err(|e| e.to_string())? {
                 match crossterm::event::read().map_err(|e| e.to_string())? {
+                    Event::Key(key) if key.kind == KeyEventKind::Release => {}
+                    Event::Key(key)
+                        if matches!(&mode, Mode::Normal | Mode::Command(_))
+                            && has_task_modifiers(&key)
+                            && task_shortcut_target(&key, &ws.labels(), ws.active_idx()).is_some() =>
+                    {
+                        let idx = task_shortcut_target(&key, &ws.labels(), ws.active_idx()).expect("shortcut target was checked");
+                        activate_task(&mut ws, idx, grid_rows, grid_cols, &mut mouse_state).map_err(|e| e.to_string())?;
+                        mode = Mode::Normal;
+                        dirty = true;
+                    }
                     Event::Key(key) => match &mut mode {
                         Mode::Normal => {
-                            if key.code == KeyCode::Char('4') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                            if key.code == KeyCode::Char('4') && key.modifiers == KeyModifiers::CONTROL {
                                 let options = MenuOptions { actions_stopped, show_desktop };
-                                let menu = MenuState::new(&ws.labels(), options);
+                                let menu = MenuState::new(&ws.labels(), options, ws.active_idx());
                                 mode = Mode::Command(menu);
                                 dirty = true;
                             } else if let Some(bytes) = compositor::key_to_bytes(&key, ws.active_tab().terminal.application_cursor_keys())
@@ -169,7 +180,7 @@ fn run() -> Result<(), String> {
                                 mode = Mode::Normal;
                                 dirty = true;
                             }
-                            KeyCode::Char('4') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            KeyCode::Char('4') if key.modifiers == KeyModifiers::CONTROL => {
                                 mode = Mode::Normal;
                                 dirty = true;
                             }
@@ -183,10 +194,7 @@ fn run() -> Result<(), String> {
                             }
                             KeyCode::Enter => match &menu.items[menu.selected] {
                                 compositor::MenuItem::Tab { idx, .. } => {
-                                    if ws.is_dead(*idx) {
-                                        ws.relaunch(*idx, grid_rows, grid_cols).map_err(|e| e.to_string())?;
-                                    }
-                                    ws.switch_to(*idx);
+                                    activate_task(&mut ws, *idx, grid_rows, grid_cols, &mut mouse_state).map_err(|e| e.to_string())?;
                                     mode = Mode::Normal;
                                     dirty = true;
                                 }
@@ -208,14 +216,11 @@ fn run() -> Result<(), String> {
                                     break 'main Ok(());
                                 }
                             },
-                            KeyCode::Char(c) => {
+                            KeyCode::Char(c) if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT => {
                                 if let Some(idx) = menu.find_by_shortcut(c) {
                                     match &menu.items[idx] {
                                         compositor::MenuItem::Tab { idx: tab_idx, .. } => {
-                                            if ws.is_dead(*tab_idx) {
-                                                ws.relaunch(*tab_idx, grid_rows, grid_cols).map_err(|e| e.to_string())?;
-                                            }
-                                            ws.switch_to(*tab_idx);
+                                            activate_task(&mut ws, *tab_idx, grid_rows, grid_cols, &mut mouse_state).map_err(|e| e.to_string())?;
                                             mode = Mode::Normal;
                                             dirty = true;
                                         }
@@ -367,6 +372,44 @@ fn mouse_button_index(button: MouseButton) -> usize {
     }
 }
 
+fn has_task_modifiers(key: &KeyEvent) -> bool {
+    let modifiers = KeyModifiers::CONTROL | KeyModifiers::ALT;
+    key.modifiers == modifiers || (matches!(key.code, KeyCode::Char(_)) && key.modifiers == (modifiers | KeyModifiers::SHIFT))
+}
+
+/// Resolve reserved task chords without consuming unrelated application keys.
+fn task_shortcut_target(key: &KeyEvent, labels: &[(char, String)], active_idx: usize) -> Option<usize> {
+    if !has_task_modifiers(key) || labels.is_empty() {
+        return None;
+    }
+    let active = active_idx.min(labels.len() - 1);
+    match key.code {
+        KeyCode::PageUp => Some(if active == 0 { labels.len() - 1 } else { active - 1 }),
+        KeyCode::PageDown => Some(if active + 1 == labels.len() { 0 } else { active + 1 }),
+        KeyCode::Char(c) => {
+            let shifted = key.modifiers.contains(KeyModifiers::SHIFT);
+            let c = if shifted { c.to_ascii_uppercase() } else { c };
+            labels
+                .iter()
+                .position(|(shortcut, _)| *shortcut == c)
+                .or_else(|| if shifted { None } else { labels.iter().position(|(shortcut, _)| shortcut.eq_ignore_ascii_case(&c)) })
+        }
+        _ => None,
+    }
+}
+
+/// Release any captured mouse buttons before switching, then reopen closed tabs.
+fn activate_task(ws: &mut workspace::Workspace, idx: usize, rows: u16, cols: u16, mouse_state: &mut MouseState) -> anyhow::Result<()> {
+    if idx != ws.active_idx() {
+        sync_mouse_capture(ws, false, mouse_state)?;
+    }
+    if ws.is_dead(idx) {
+        ws.relaunch(idx, rows, cols)?;
+    }
+    ws.switch_to(idx);
+    Ok(())
+}
+
 fn clamp_mouse_position((column, row): (u16, u16), screen: &vt100::Screen) -> Option<(u16, u16)> {
     let (rows, columns) = screen.size();
     if rows == 0 || columns == 0 {
@@ -382,14 +425,13 @@ fn clamp_mouse_position((column, row): (u16, u16), screen: &vt100::Screen) -> Op
     Some((column.min(columns - 1).min(limit), row.min(rows - 1).min(limit)))
 }
 
-fn sync_mouse_capture(ws: &mut workspace::Workspace, mode: &Mode, state: &mut MouseState) -> io::Result<()> {
+fn sync_mouse_capture(ws: &mut workspace::Workspace, allow_capture: bool, state: &mut MouseState) -> io::Result<()> {
     let tab = ws.active_tab();
-    let desired =
-        if matches!(mode, Mode::Normal) && tab.pty.is_some() && tab.terminal.screen().mouse_protocol_mode() != vt100::MouseProtocolMode::None {
-            Some(ws.active_idx())
-        } else {
-            None
-        };
+    let desired = if allow_capture && tab.pty.is_some() && tab.terminal.screen().mouse_protocol_mode() != vt100::MouseProtocolMode::None {
+        Some(ws.active_idx())
+    } else {
+        None
+    };
     if desired == state.tab {
         return Ok(());
     }
@@ -438,6 +480,60 @@ fn toggle_desktop(
 
 fn grid_dimensions(width: u16, height: u16, show_desktop: bool) -> (u16, u16) {
     if show_desktop { (height.saturating_sub(3), width.saturating_sub(2)) } else { (height, width) }
+}
+
+#[cfg(test)]
+mod task_shortcut_tests {
+    use super::*;
+
+    fn labels() -> Vec<(char, String)> {
+        vec![('a', "Alpha".into()), ('b', "Beta".into()), ('C', "Charlie".into())]
+    }
+
+    fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, modifiers)
+    }
+
+    #[test]
+    fn direct_task_shortcuts_match_configured_characters() {
+        let modifiers = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        let labels = labels();
+        assert_eq!(task_shortcut_target(&key(KeyCode::Char('a'), modifiers), &labels, 1), Some(0));
+        assert_eq!(task_shortcut_target(&key(KeyCode::Char('b'), modifiers), &labels, 0), Some(1));
+        assert_eq!(task_shortcut_target(&key(KeyCode::Char('c'), modifiers), &labels, 0), Some(2));
+        assert_eq!(task_shortcut_target(&key(KeyCode::Char('c'), modifiers | KeyModifiers::SHIFT), &labels, 0), Some(2));
+        assert_eq!(task_shortcut_target(&key(KeyCode::Char('a'), modifiers | KeyModifiers::SHIFT), &labels, 0), None);
+        assert_eq!(task_shortcut_target(&key(KeyCode::Char('x'), modifiers), &labels, 0), None);
+    }
+
+    #[test]
+    fn exact_case_wins_for_case_distinct_shortcuts() {
+        let labels = vec![('a', "lower".into()), ('A', "upper".into())];
+        let modifiers = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        assert_eq!(task_shortcut_target(&key(KeyCode::Char('a'), modifiers), &labels, 0), Some(0));
+        assert_eq!(task_shortcut_target(&key(KeyCode::Char('a'), modifiers | KeyModifiers::SHIFT), &labels, 0), Some(1));
+    }
+
+    #[test]
+    fn page_keys_cycle_and_wrap_without_extra_modifiers() {
+        let modifiers = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        let labels = labels();
+        assert_eq!(task_shortcut_target(&key(KeyCode::PageDown, modifiers), &labels, 0), Some(1));
+        assert_eq!(task_shortcut_target(&key(KeyCode::PageDown, modifiers), &labels, 2), Some(0));
+        assert_eq!(task_shortcut_target(&key(KeyCode::PageUp, modifiers), &labels, 0), Some(2));
+        assert_eq!(task_shortcut_target(&key(KeyCode::PageUp, modifiers), &labels, 2), Some(1));
+        assert_eq!(task_shortcut_target(&key(KeyCode::PageUp, modifiers | KeyModifiers::SHIFT), &labels, 1), None);
+        assert_eq!(task_shortcut_target(&key(KeyCode::PageDown, modifiers), &[], 0), None);
+    }
+
+    #[test]
+    fn unrelated_and_more_modified_keys_are_not_reserved() {
+        let labels = labels();
+        assert_eq!(task_shortcut_target(&key(KeyCode::Char('a'), KeyModifiers::CONTROL), &labels, 0), None);
+        assert_eq!(task_shortcut_target(&key(KeyCode::Char('a'), KeyModifiers::ALT), &labels, 0), None);
+        assert_eq!(task_shortcut_target(&key(KeyCode::Char('a'), KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER), &labels, 0), None);
+        assert_eq!(task_shortcut_target(&key(KeyCode::Left, KeyModifiers::CONTROL | KeyModifiers::ALT), &labels, 0), None);
+    }
 }
 
 #[cfg(test)]

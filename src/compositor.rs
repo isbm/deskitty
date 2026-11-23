@@ -40,15 +40,14 @@ pub struct MenuState {
 }
 
 impl MenuState {
-    /// Build a menu from tab labels, followed by the available toggles and a
-    /// `Quit` entry.
-    pub fn new(labels: &[(char, String)], options: MenuOptions) -> Self {
+    /// Build a menu from tab labels, selecting the active tab when present.
+    pub fn new(labels: &[(char, String)], options: MenuOptions, active_idx: usize) -> Self {
         let mut items: Vec<MenuItem> =
             labels.iter().enumerate().map(|(idx, (shortcut, name))| MenuItem::Tab { idx, shortcut: *shortcut, name: name.clone() }).collect();
         items.push(MenuItem::ToggleActions { stopped: options.actions_stopped });
         items.push(MenuItem::ToggleDesktop { visible: options.show_desktop });
         items.push(MenuItem::Quit);
-        Self { items, selected: 0 }
+        Self { items, selected: if active_idx < labels.len() { active_idx } else { 0 } }
     }
 
     /// Move selection to the next item (wrapping).
@@ -215,7 +214,7 @@ pub fn render(
     let area = f.area();
 
     let grid_rect = terminal_grid_rect(area, show_desktop);
-    if show_desktop {
+    if show_desktop && area.width >= 3 && area.height >= 3 {
         let border_stops =
             vec![Color::Rgb(255, 95, 135), Color::Rgb(135, 95, 255), Color::Rgb(0, 255, 255), Color::Rgb(135, 95, 255), Color::Rgb(255, 95, 135)];
         let corner_color = bottom_right_corner_color(area, &border_stops);
@@ -563,8 +562,8 @@ fn render_status_bar(
 }
 
 fn render_menu(f: &mut Frame, area: Rect, menu: &MenuState) {
-    let menu_width: u16 = 50;
-    let menu_height = (menu.items.len() + 4) as u16;
+    let menu_width = 50.min(area.width);
+    let menu_height = menu.items.len().saturating_add(5).min(area.height as usize) as u16;
 
     let x = area.x + (area.width.saturating_sub(menu_width)) / 2;
     let y = area.y + (area.height.saturating_sub(menu_height)) / 2;
@@ -590,22 +589,33 @@ fn render_menu(f: &mut Frame, area: Rect, menu: &MenuState) {
     let inner_area = block.inner(menu_area);
     f.render_widget(block, menu_area);
 
-    let header_rect = Rect::new(inner_area.x, inner_area.y, inner_area.width, 1);
-    f.render_widget(
-        &DashedTitle {
-            text: "Applications",
-            text_fg: crate::palette::PRIMARY,
-            grad_start: crate::palette::PROCESSING,
-            grad_end: crate::palette::PROCESSING_DIMMED,
-        },
-        header_rect,
-    );
+    if inner_area.width > 0 && inner_area.height > 0 {
+        let header_rect = Rect::new(inner_area.x, inner_area.y, inner_area.width, 1);
+        if inner_area.width >= 14 {
+            f.render_widget(
+                &DashedTitle {
+                    text: "Applications",
+                    text_fg: crate::palette::PRIMARY,
+                    grad_start: crate::palette::PROCESSING,
+                    grad_end: crate::palette::PROCESSING_DIMMED,
+                },
+                header_rect,
+            );
+        } else {
+            f.render_widget(Paragraph::new(" Applications ").style(Style::default().fg(crate::palette::PRIMARY)), header_rect);
+        }
+    }
 
-    let items_start_y = inner_area.y + 2;
+    let items_start_y = inner_area.y + inner_area.height.min(2);
+    let visible_rows = inner_area.height.saturating_sub(2);
     let inner_width = inner_area.width as usize;
+    let tab_count = menu.items.iter().take_while(|item| matches!(item, MenuItem::Tab { .. })).count();
 
     let mut lines: Vec<Line> = Vec::new();
     for (i, item) in menu.items.iter().enumerate() {
+        if i == tab_count {
+            lines.push(Line::styled("─".repeat(inner_width), Style::default().fg(crate::palette::PROCESSING_DIMMED)));
+        }
         let (label, hint) = match item {
             MenuItem::Tab { name, shortcut, .. } => (name.clone(), shortcut.to_uppercase().to_string()),
             MenuItem::ToggleActions { stopped } => {
@@ -636,8 +646,10 @@ fn render_menu(f: &mut Frame, area: Rect, menu: &MenuState) {
         ]));
     }
 
-    let text = Text::from(lines);
-    let items_area = Rect::new(inner_area.x, items_start_y, inner_area.width, menu.items.len() as u16);
+    let selected_row = menu.selected + usize::from(menu.selected >= tab_count);
+    let scroll = selected_row.saturating_sub(visible_rows.saturating_sub(1) as usize);
+    let text = Text::from(lines.into_iter().skip(scroll).take(visible_rows as usize).collect::<Vec<_>>());
+    let items_area = Rect::new(inner_area.x, items_start_y, inner_area.width, visible_rows);
     f.render_widget(Paragraph::new(text), items_area);
 }
 
@@ -657,7 +669,15 @@ pub fn key_to_bytes(key: &KeyEvent, app_cursor: bool) -> Option<Vec<u8>> {
     match key.code {
         KeyCode::Char(c) => {
             if key.modifiers.contains(KeyModifiers::CONTROL) {
-                if c.is_ascii_alphabetic() { Some(vec![(c.to_ascii_lowercase() as u8) & 0x1f]) } else { None }
+                if c.is_ascii_alphabetic() {
+                    let ctrl = (c.to_ascii_lowercase() as u8) & 0x1f;
+                    if key.modifiers.contains(KeyModifiers::ALT) { Some(vec![0x1b, ctrl]) } else { Some(vec![ctrl]) }
+                } else if c == '4' && key.modifiers.contains(KeyModifiers::ALT) {
+                    // Crossterm maps the legacy Ctrl+\ byte to Ctrl+4.
+                    Some(vec![0x1b, 0x1c])
+                } else {
+                    None
+                }
             } else if key.modifiers.contains(KeyModifiers::ALT) {
                 let mut v = vec![0x1b];
                 let mut buf = [0u8; 4];
@@ -670,9 +690,9 @@ pub fn key_to_bytes(key: &KeyEvent, app_cursor: bool) -> Option<Vec<u8>> {
                 Some(buf[..len].to_vec())
             }
         }
-        KeyCode::Enter => Some(vec![b'\r']),
-        KeyCode::Backspace => Some(vec![0x7f]),
-        KeyCode::Tab => Some(vec![b'\t']),
+        KeyCode::Enter => Some(with_alt_prefix(b'\r', key.modifiers)),
+        KeyCode::Backspace => Some(with_alt_prefix(0x7f, key.modifiers)),
+        KeyCode::Tab => Some(with_alt_prefix(b'\t', key.modifiers)),
         KeyCode::Esc => Some(vec![0x1b]),
         KeyCode::Up => Some(key_sequence(1, 'A', key.modifiers, app_cursor)),
         KeyCode::Down => Some(key_sequence(1, 'B', key.modifiers, app_cursor)),
@@ -687,6 +707,10 @@ pub fn key_to_bytes(key: &KeyEvent, app_cursor: bool) -> Option<Vec<u8>> {
         KeyCode::F(n) => fn_key(n, key.modifiers),
         _ => None,
     }
+}
+
+fn with_alt_prefix(byte: u8, modifiers: KeyModifiers) -> Vec<u8> {
+    if modifiers.contains(KeyModifiers::ALT) { vec![0x1b, byte] } else { vec![byte] }
 }
 
 fn key_sequence(parameter: u8, suffix: char, modifiers: KeyModifiers, ss3: bool) -> Vec<u8> {

@@ -14,7 +14,7 @@ debug scanning, and the desktop frame are all controlled from it.
 
 - Multiple tabs, each with its own PTY and terminal emulator.
 - Full-screen terminal grid with resize support.
-- Tab switching through a command menu.
+- Tab switching through a command menu or global shortcuts.
 - Configurable working directory per tab.
 - Text-triggered automation with background-colour matching.
 - Disappearance triggers with a configurable timeout.
@@ -50,14 +50,27 @@ paths may use any extension. There is no automatic fallback to the legacy
 
 | Key | Action |
 | --- | --- |
-| `Ctrl+\` | Open or close the command menu |
+| `Ctrl+\` | Open or close the Tasks menu |
+| `Ctrl+Alt+` configured task shortcut | Switch directly to that task |
+| `Ctrl+Alt+PageUp` / `Ctrl+Alt+PageDown` | Switch to the previous / next configured task |
 | `Up` / `Down` | Move through menu items |
 | `Enter` | Activate the selected item |
-| Shortcut letter | Activate a tab or menu item directly |
+| Shortcut key | Activate a task or menu item directly |
 | `Esc` | Close the menu |
-| `q` | Quit from the command menu |
+| `q` | Quit from the Tasks menu |
 
-Keys typed while the menu is closed go directly to the active tab.
+Cycling follows configuration order, wraps at either end, and relaunches a
+stopped target. The menu starts at the active task and visually separates the
+tasks from standard actions with a divider. Deskitty intercepts matching global
+chords before they reach the active child application; other keys typed while
+the menu is closed go to that application.
+
+Shortcut availability depends on the terminal, desktop, operating system, and
+keyboard: some combinations may be intercepted or not distinguishable. In
+legacy terminal input, `Ctrl+Alt+H`, `Ctrl+Alt+I`, and `Ctrl+Alt+M` may be
+indistinguishable from `Alt+Backspace`, `Alt+Tab`, and `Alt+Enter`, respectively.
+`Ctrl+Alt` with a nonletter shortcut may also be indistinguishable. Use the
+`Ctrl+\` menu as the reliable fallback when global shortcuts are unavailable.
 
 ## Documentation
 

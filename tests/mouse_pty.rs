@@ -422,6 +422,39 @@ fn capture_follows_active_tab() {
     let before = outer.output.len();
     outer.send(b"\x1ca");
     outer.wait_for("capture restored for first child", |out| contains(&out[before..], CAPTURE_ON));
+
+    // A global task shortcut can switch tabs while a child-owned button is
+    // held. Release it in the old child before disabling its mouse capture.
+    fs::write(a.join("drag.go"), b"").unwrap();
+    outer.wait_for("first child drag mode", |_| a.join("drag.ready").is_file());
+    let down = sgr(0, 10, 6, false);
+    let up = sgr(0, 10, 6, true);
+    outer.send(&down);
+    outer.wait_for("first child mouse down", |_| fs::metadata(a.join("drag.bytes")).is_ok_and(|m| m.len() >= down.len() as u64));
+    outer.drain();
+    let before = outer.output.len();
+    outer.send(b"\x1b\x02"); // Ctrl+Alt+B, without opening the menu.
+    outer.wait_for("global switch disables capture", |out| contains(&out[before..], CAPTURE_OFF));
+    outer.wait_for("first child synthetic mouse release", |_| {
+        fs::metadata(a.join("drag.bytes")).is_ok_and(|m| m.len() >= (down.len() + up.len()) as u64)
+    });
+    fs::write(b.join("drag.mode"), b"").unwrap();
+    fs::write(b.join("drag.go"), b"").unwrap();
+    outer.wait_for("second child ready after global switch", |_| b.join("drag.ready").is_file());
+    outer.send(&[SENTINEL]);
+    outer.wait_for("second child global-switch sentinel", |_| b.join("drag.done").is_file());
+    assert_eq!(fs::read(b.join("drag.bytes")).unwrap(), b"", "global shortcut leaked to the new tab");
+
+    outer.drain();
+    let before = outer.output.len();
+    outer.send(b"\x1b\x01"); // Ctrl+Alt+A.
+    outer.wait_for("capture restored after global switch", |out| contains(&out[before..], CAPTURE_ON));
+    outer.send(&[SENTINEL]);
+    outer.wait_for("first child drag sentinel", |_| a.join("drag.done").is_file());
+    let mut expected = down;
+    expected.extend(up);
+    assert_eq!(fs::read(a.join("drag.bytes")).unwrap(), expected);
+
     outer.drain();
     let before = outer.output.len();
     fs::write(a.join("stop"), b"").unwrap();

@@ -61,7 +61,7 @@ Each tab is one program running inside its own pseudo-terminal.
 | Field | Required | Description |
 | --- | --- | --- |
 | `name` | yes | Label shown in the menu and status bar. |
-| `shortcut` | yes | Single character used to jump to the tab from the menu. |
+| `shortcut` | yes | Single character used to jump to the tab from the menu or with `Ctrl+Alt`. |
 | `command` | yes | Program and arguments as a YAML list. |
 | `cwd` | no | Working directory for the program. |
 | `default` | no | Starts this tab when deskitty launches. |
@@ -71,6 +71,22 @@ the first tab is used.
 
 `tabs` is an ordered list. Menu and status order follow the configuration
 order.
+
+### Switching tasks
+
+Press `Ctrl+Alt` with a configured task's shortcut to switch directly to it.
+For example, `Ctrl+Alt+E` switches to the `Editor` task in the example above.
+`Ctrl+Alt+PageUp` and `Ctrl+Alt+PageDown` cycle through configured tasks in
+order, wrapping at either end. Cycling to a stopped task relaunches it.
+Deskitty intercepts matching global chords before they reach the active child
+application.
+
+Shortcut availability depends on the terminal, desktop, operating system, and
+keyboard: some combinations may be intercepted or not distinguishable. In
+legacy terminal input, `Ctrl+Alt+H`, `Ctrl+Alt+I`, and `Ctrl+Alt+M` may be
+indistinguishable from `Alt+Backspace`, `Alt+Tab`, and `Alt+Enter`, respectively.
+`Ctrl+Alt` with a nonletter shortcut may also be indistinguishable. Use the
+`Ctrl+\` menu as the reliable fallback when global shortcuts are unavailable.
 
 ### Working directory
 
@@ -130,12 +146,15 @@ the command menu.
 
 ## Command menu
 
-Press `Ctrl+\` to open the menu. It contains, in order:
+Press `Ctrl+\` to open the Tasks menu. It starts at the active task and contains,
+in order:
 
 1. Tabs, in configuration order.
 2. `Stop actions` / `Resume actions`.
 3. `Hide desktop` / `Show desktop`.
 4. `Quit`.
+
+A divider visually separates the tasks from the standard actions.
 
 ### Actions toggle
 

@@ -3,6 +3,7 @@ use crate::scan::ScanState;
 use crate::terminal::Terminal;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::backend::{CrosstermBackend, TestBackend};
+use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::{TerminalOptions, Viewport};
 
@@ -13,7 +14,7 @@ fn options() -> MenuOptions {
 #[test]
 fn menu_orders_tabs_toggles_and_quit() {
     let labels = vec![('t', "Editor".to_string())];
-    let menu = MenuState::new(&labels, options());
+    let menu = MenuState::new(&labels, options(), 0);
 
     assert_eq!(menu.items.len(), 4);
     assert!(matches!(menu.items[0], MenuItem::Tab { .. }));
@@ -25,7 +26,7 @@ fn menu_orders_tabs_toggles_and_quit() {
 #[test]
 fn navigation_wraps_through_every_item() {
     let labels = vec![('t', "Editor".to_string())];
-    let mut menu = MenuState::new(&labels, options());
+    let mut menu = MenuState::new(&labels, options(), 0);
 
     menu.next();
     assert_eq!(menu.selected, 1);
@@ -40,11 +41,163 @@ fn navigation_wraps_through_every_item() {
 #[test]
 fn finds_toggle_shortcuts() {
     let labels = vec![('t', "Editor".to_string())];
-    let menu = MenuState::new(&labels, MenuOptions { actions_stopped: true, show_desktop: false });
+    let menu = MenuState::new(&labels, MenuOptions { actions_stopped: true, show_desktop: false }, 0);
 
     assert_eq!(menu.find_by_shortcut('a'), Some(1));
     assert_eq!(menu.find_by_shortcut('d'), Some(2));
     assert_eq!(menu.find_by_shortcut('q'), Some(3));
+}
+
+#[test]
+fn menu_selects_current_tab_each_time_and_falls_back_safely() {
+    let labels = vec![('e', "Editor".to_string()), ('t', "Terminal".to_string()), ('b', "Browser".to_string())];
+    assert_eq!(MenuState::new(&labels, options(), 0).selected, 0);
+    let mut menu = MenuState::new(&labels, options(), 1);
+    assert_eq!(menu.selected, 1);
+    assert!(matches!(menu.items[menu.selected], MenuItem::Tab { idx: 1, .. }));
+    menu.next();
+    assert_eq!(menu.selected, 2);
+    assert_eq!(MenuState::new(&labels, options(), 1).selected, 1);
+    assert_eq!(MenuState::new(&labels, options(), 2).selected, 2);
+    for invalid in [labels.len(), usize::MAX] {
+        assert_eq!(MenuState::new(&labels, options(), invalid).selected, 0);
+    }
+    let empty = MenuState::new(&[], options(), usize::MAX);
+    assert_eq!(empty.selected, 0);
+    assert!(matches!(empty.items[0], MenuItem::ToggleActions { .. }));
+}
+
+fn menu_buffer(menu: MenuState, area: Rect) -> Buffer {
+    menu_buffer_with_desktop(menu, area, false)
+}
+
+fn menu_buffer_with_desktop(menu: MenuState, area: Rect, desktop: bool) -> Buffer {
+    let child = Terminal::new(1, 1);
+    let backend = TestBackend::new(area.right(), area.bottom());
+    let mut renderer = ratatui::Terminal::with_options(backend, TerminalOptions { viewport: Viewport::Fixed(area) }).unwrap();
+    renderer.draw(|frame| render(frame, child.screen(), &[], 0, &Mode::Command(menu), None, false, desktop, &ScanState::default())).unwrap();
+    renderer.backend().buffer().clone()
+}
+
+fn row_text(buffer: &Buffer, area: Rect, y: u16) -> String {
+    (area.left()..area.right()).map(|x| buffer.cell((x, y)).unwrap().symbol()).collect()
+}
+
+#[test]
+fn menu_divider_separates_tabs_from_all_standard_items_without_affecting_indices() {
+    let area = Rect::new(4, 3, 60, 20);
+    let labels = vec![('e', "Editor".to_string()), ('t', "Terminal".to_string())];
+    for (index, text) in ["Editor", "Terminal", "Stop actions", "Hide desktop", "Quit"].into_iter().enumerate() {
+        let mut menu = MenuState::new(&labels, options(), 1);
+        menu.selected = index;
+        let buffer = menu_buffer(menu, area);
+        let y = 11 + index as u16 + u16::from(index >= labels.len());
+        assert!(row_text(&buffer, area, y).contains(text));
+        assert_eq!(buffer.cell((10, y)).unwrap().bg, crate::palette::HIGHLIGHT);
+        assert_ne!(buffer.cell((10, 13)).unwrap().bg, crate::palette::HIGHLIGHT);
+    }
+    let buffer = menu_buffer(MenuState::new(&labels, options(), 1), area);
+    for (y, text) in [(11, "Editor"), (12, "Terminal"), (14, "Stop actions"), (15, "Hide desktop"), (16, "Quit")] {
+        assert!(row_text(&buffer, area, y).contains(text), "row {y}");
+    }
+    let divider = row_text(&buffer, area, 13);
+    assert!(divider.contains(&"─".repeat(48)));
+
+    let mut menu = MenuState::new(&labels, options(), 1);
+    menu.next();
+    assert_eq!(menu.selected, 2);
+    assert!(matches!(menu.items[menu.selected], MenuItem::ToggleActions { .. }));
+    assert_eq!(menu.find_by_shortcut('t'), Some(1));
+    assert_eq!(menu.find_by_shortcut('a'), Some(2));
+    assert_eq!(menu.find_by_shortcut('d'), Some(3));
+    assert_eq!(menu.find_by_shortcut('q'), Some(4));
+    menu.prev();
+    assert_eq!(menu.selected, 1);
+    menu.prev();
+    menu.prev();
+    assert_eq!(menu.selected, 4);
+}
+
+#[test]
+fn menu_renders_toggle_labels_and_divider_even_without_tabs() {
+    let area = Rect::new(0, 0, 60, 20);
+    for (options, actions, desktop) in [
+        (MenuOptions { actions_stopped: false, show_desktop: true }, "Stop actions", "Hide desktop"),
+        (MenuOptions { actions_stopped: true, show_desktop: false }, "Resume actions", "Show desktop"),
+    ] {
+        let mut menu = MenuState::new(&[], options, 99);
+        let buffer = menu_buffer(MenuState::new(&[], options, 99), area);
+        assert!(row_text(&buffer, area, 9).contains(&"─".repeat(48)));
+        assert!(row_text(&buffer, area, 10).contains(actions));
+        assert!(row_text(&buffer, area, 11).contains(desktop));
+        assert!(row_text(&buffer, area, 12).contains("Quit"));
+        assert_eq!(buffer.cell((6, 10)).unwrap().bg, crate::palette::HIGHLIGHT);
+        assert_ne!(buffer.cell((6, 9)).unwrap().bg, crate::palette::HIGHLIGHT);
+        menu.prev();
+        assert_eq!(menu.selected, 2);
+        menu.next();
+        assert_eq!(menu.selected, 0);
+    }
+}
+
+#[test]
+fn clipped_menu_keeps_selected_item_visible_and_handles_tiny_viewports() {
+    let labels: Vec<_> = (0..8).map(|i| (char::from(b'b' + i), format!("Tab{i}"))).collect();
+    let area = Rect::new(2, 3, 30, 7);
+    for index in 0..labels.len() + 3 {
+        let mut menu = MenuState::new(&labels, options(), 0);
+        menu.selected = index;
+        let expected =
+            if index < labels.len() { format!("Tab{index}") } else { ["Stop actions", "Hide desktop", "Quit"][index - labels.len()].to_string() };
+        let buffer = menu_buffer(menu, area);
+        let selected_rows: Vec<_> = (area.top()..area.bottom())
+            .filter(|&y| (area.left()..area.right()).any(|x| buffer.cell((x, y)).unwrap().bg == crate::palette::HIGHLIGHT))
+            .collect();
+        assert_eq!(selected_rows.len(), 1, "index {index}");
+        assert!(row_text(&buffer, area, selected_rows[0]).contains(&expected), "index {index}");
+    }
+    for width in 0..=20 {
+        for height in 0..=8 {
+            let area = Rect::new(2, 3, width, height);
+            for desktop in [false, true] {
+                menu_buffer_with_desktop(MenuState::new(&labels, options(), 7), area, desktop);
+                menu_buffer_with_desktop(MenuState::new(&[], options(), 0), area, desktop);
+            }
+        }
+    }
+}
+
+#[test]
+fn ctrl_alt_ascii_letters_preserve_both_modifiers() {
+    for c in 'a'..='z' {
+        let ctrl = c as u8 & 0x1f;
+        for letter in [c, c.to_ascii_uppercase()] {
+            for app_cursor in [false, true] {
+                for shift in [KeyModifiers::NONE, KeyModifiers::SHIFT] {
+                    let key = KeyEvent::new(KeyCode::Char(letter), KeyModifiers::CONTROL | KeyModifiers::ALT | shift);
+                    assert_eq!(key_to_bytes(&key, app_cursor), Some(vec![0x1b, ctrl]), "{key:?}");
+                    let key = KeyEvent::new(KeyCode::Char(letter), KeyModifiers::CONTROL | shift);
+                    assert_eq!(key_to_bytes(&key, app_cursor), Some(vec![ctrl]), "{key:?}");
+                }
+                assert_eq!(key_to_bytes(&KeyEvent::new(KeyCode::Char(letter), KeyModifiers::ALT), app_cursor), Some(vec![0x1b, letter as u8]));
+                assert_eq!(key_to_bytes(&KeyEvent::new(KeyCode::Char(letter), KeyModifiers::NONE), app_cursor), Some(vec![letter as u8]));
+            }
+        }
+    }
+    assert_eq!(key_to_bytes(&KeyEvent::new(KeyCode::Char('4'), KeyModifiers::CONTROL), false), None);
+    assert_eq!(key_to_bytes(&KeyEvent::new(KeyCode::Char('4'), KeyModifiers::CONTROL | KeyModifiers::ALT), false), Some(vec![0x1b, 0x1c]));
+    for modifiers in [KeyModifiers::CONTROL, KeyModifiers::CONTROL | KeyModifiers::ALT] {
+        assert_eq!(key_to_bytes(&KeyEvent::new(KeyCode::Char('é'), modifiers), false), None);
+    }
+    assert_eq!(key_to_bytes(&KeyEvent::new(KeyCode::Char('é'), KeyModifiers::ALT), false), Some("\x1bé".as_bytes().to_vec()));
+}
+
+#[test]
+fn alt_modified_control_keys_keep_their_escape_prefix() {
+    for (code, byte) in [(KeyCode::Enter, b'\r'), (KeyCode::Tab, b'\t'), (KeyCode::Backspace, 0x7f)] {
+        assert_eq!(key_to_bytes(&KeyEvent::new(code, KeyModifiers::NONE), false), Some(vec![byte]));
+        assert_eq!(key_to_bytes(&KeyEvent::new(code, KeyModifiers::ALT), false), Some(vec![0x1b, byte]));
+    }
 }
 
 #[test]
@@ -179,7 +332,7 @@ fn cursor_tracks_typing_movement_and_child_visibility() {
 #[test]
 fn modal_windows_hide_child_cursor() {
     let terminal = Terminal::new(20, 78);
-    for mode in [Mode::Command(MenuState::new(&[], options())), Mode::Notice(Notice::new("Notice", vec![]))] {
+    for mode in [Mode::Command(MenuState::new(&[], options(), 0)), Mode::Notice(Notice::new("Notice", vec![]))] {
         let host = draw_cursor(&terminal, true, &mode, &ScanState::default(), Rect::new(0, 0, 80, 23));
         assert!(host.screen().hide_cursor());
     }
