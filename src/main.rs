@@ -3,6 +3,7 @@ mod clidef;
 mod compositor;
 mod config;
 mod events;
+mod mouse;
 mod palette;
 mod proc;
 mod pty;
@@ -27,7 +28,10 @@ mod terminal_ut;
 
 use compositor::{MenuOptions, MenuState, Mode, Notice};
 use crossterm::ExecutableCommand;
-use crossterm::event::{Event, KeyCode, KeyModifiers};
+use crossterm::event::{
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyCode, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
+};
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Rect, Size};
 use std::io;
@@ -83,9 +87,11 @@ fn run() -> Result<(), String> {
     };
     let mut dirty = true;
     let mut prev_bg_active = false;
+    let mut mouse_state = MouseState::default();
     let tick = Duration::from_millis(16);
 
     let result: Result<(), String> = (|| {
+        io::stdout().execute(EnableBracketedPaste).map_err(|e| e.to_string())?;
         'main: loop {
             if ws.poll_all().map_err(|e| e.to_string())? {
                 dirty = true;
@@ -140,6 +146,7 @@ fn run() -> Result<(), String> {
                 }
             }
             ws.tick_actions(Instant::now(), action_mode != workspace::ActionMode::Active).map_err(|e| e.to_string())?;
+            sync_mouse_capture(&mut ws, &mode, &mut mouse_state).map_err(|e| e.to_string())?;
 
             if crossterm::event::poll(tick).map_err(|e| e.to_string())? {
                 match crossterm::event::read().map_err(|e| e.to_string())? {
@@ -242,6 +249,26 @@ fn run() -> Result<(), String> {
                             _ => {}
                         },
                     },
+                    Event::Paste(text) if matches!(&mode, Mode::Normal) => {
+                        let tab = ws.active_tab_mut();
+                        let bytes = tab.terminal.paste_bytes(&text);
+                        if let Some(ref mut pty) = tab.pty {
+                            pty.write(&bytes).map_err(|e| e.to_string())?;
+                            dirty = true;
+                        }
+                    }
+                    Event::Mouse(event) if matches!(&mode, Mode::Normal) && mouse_state.tab == Some(ws.active_idx()) => {
+                        let size = term.size().map_err(|e| e.to_string())?;
+                        let area = Rect::new(0, 0, size.width, size.height);
+                        let tab = ws.active_tab_mut();
+                        let screen = tab.terminal.screen();
+                        let position = compositor::terminal_mouse_position(area, screen, show_desktop, scan.active(), event.column, event.row);
+                        if let Some(bytes) = mouse_state.route(&event, position, screen)
+                            && let Some(ref mut pty) = tab.pty
+                        {
+                            pty.write(&bytes).map_err(|e| e.to_string())?;
+                        }
+                    }
                     Event::Resize(cols, rows) => {
                         let (new_rows, new_cols) = grid_dimensions(cols, rows, show_desktop);
                         grid_rows = new_rows;
@@ -281,12 +308,120 @@ fn run() -> Result<(), String> {
         }
     })();
 
-    crossterm::terminal::disable_raw_mode().map_err(|e| e.to_string())?;
-    io::stdout().execute(crossterm::terminal::LeaveAlternateScreen).map_err(|e| e.to_string())?;
+    let mouse_cleanup = if mouse_state.enabled { io::stdout().execute(DisableMouseCapture).map(|_| ()).map_err(|e| e.to_string()) } else { Ok(()) };
+    let paste_cleanup = io::stdout().execute(DisableBracketedPaste).map(|_| ()).map_err(|e| e.to_string());
+    let raw_cleanup = crossterm::terminal::disable_raw_mode().map_err(|e| e.to_string());
+    let screen_cleanup = io::stdout().execute(crossterm::terminal::LeaveAlternateScreen).map(|_| ()).map_err(|e| e.to_string());
 
     drop(ws);
 
-    result
+    result.and(mouse_cleanup).and(paste_cleanup).and(raw_cleanup).and(screen_cleanup)
+}
+
+/// Tracks presses that began in the child grid, so their releases cannot be
+/// lost if the pointer leaves the grid or a modal window opens.
+#[derive(Default)]
+struct MouseState {
+    enabled: bool,
+    tab: Option<usize>,
+    pressed: [Option<(u16, u16)>; 3],
+}
+
+impl MouseState {
+    fn route(&mut self, event: &MouseEvent, position: Option<(u16, u16)>, screen: &vt100::Screen) -> Option<Vec<u8>> {
+        match event.kind {
+            MouseEventKind::Down(button) => {
+                let index = mouse_button_index(button);
+                let position = position?;
+                let bytes = mouse::encode_mouse(event, screen, position.0, position.1)?;
+                if screen.mouse_protocol_mode() != vt100::MouseProtocolMode::Press {
+                    self.pressed[index] = Some(position);
+                }
+                Some(bytes)
+            }
+            MouseEventKind::Drag(button) => {
+                let index = mouse_button_index(button);
+                self.pressed[index]?;
+                let position = position?;
+                self.pressed[index] = Some(position);
+                mouse::encode_mouse(event, screen, position.0, position.1)
+            }
+            MouseEventKind::Up(button) => {
+                let last = self.pressed[mouse_button_index(button)].take()?;
+                let position = clamp_mouse_position(position.unwrap_or(last), screen)?;
+                mouse::encode_mouse(event, screen, position.0, position.1)
+            }
+            _ => {
+                let position = position?;
+                mouse::encode_mouse(event, screen, position.0, position.1)
+            }
+        }
+    }
+}
+
+fn mouse_button_index(button: MouseButton) -> usize {
+    match button {
+        MouseButton::Left => 0,
+        MouseButton::Middle => 1,
+        MouseButton::Right => 2,
+    }
+}
+
+fn clamp_mouse_position((column, row): (u16, u16), screen: &vt100::Screen) -> Option<(u16, u16)> {
+    let (rows, columns) = screen.size();
+    if rows == 0 || columns == 0 {
+        return None;
+    }
+    // Releases must remain representable even if a drag crosses the coordinate
+    // limit of a legacy mouse encoding.
+    let limit = match screen.mouse_protocol_encoding() {
+        vt100::MouseProtocolEncoding::Default => 222,
+        vt100::MouseProtocolEncoding::Utf8 => 2014,
+        vt100::MouseProtocolEncoding::Sgr => u16::MAX,
+    };
+    Some((column.min(columns - 1).min(limit), row.min(rows - 1).min(limit)))
+}
+
+fn sync_mouse_capture(ws: &mut workspace::Workspace, mode: &Mode, state: &mut MouseState) -> io::Result<()> {
+    let tab = ws.active_tab();
+    let desired =
+        if matches!(mode, Mode::Normal) && tab.pty.is_some() && tab.terminal.screen().mouse_protocol_mode() != vt100::MouseProtocolMode::None {
+            Some(ws.active_idx())
+        } else {
+            None
+        };
+    if desired == state.tab {
+        return Ok(());
+    }
+
+    if state.tab == Some(ws.active_idx()) {
+        let tab = ws.active_tab_mut();
+        for (index, position) in state.pressed.iter_mut().enumerate() {
+            let Some(position) = position.take() else { continue };
+            let Some((column, row)) = clamp_mouse_position(position, tab.terminal.screen()) else { continue };
+            let button = [MouseButton::Left, MouseButton::Middle, MouseButton::Right][index];
+            let release = MouseEvent { kind: MouseEventKind::Up(button), column, row, modifiers: KeyModifiers::NONE };
+            if let Some(bytes) = mouse::encode_mouse(&release, tab.terminal.screen(), column, row)
+                && let Some(ref mut pty) = tab.pty
+            {
+                pty.write(&bytes)?;
+            }
+        }
+    }
+    state.pressed = [None; 3];
+
+    if desired.is_some() != state.enabled {
+        if desired.is_some() {
+            // Set first so cleanup also disables capture if writing the command fails.
+            state.enabled = true;
+            io::stdout().execute(EnableMouseCapture)?;
+        } else {
+            io::stdout().execute(DisableMouseCapture)?;
+            state.enabled = false;
+        }
+    }
+    state.tab = desired;
+    Ok(())
 }
 
 fn toggle_desktop(
@@ -303,4 +438,113 @@ fn toggle_desktop(
 
 fn grid_dimensions(width: u16, height: u16, show_desktop: bool) -> (u16, u16) {
     if show_desktop { (height.saturating_sub(3), width.saturating_sub(2)) } else { (height, width) }
+}
+
+#[cfg(test)]
+mod mouse_routing_tests {
+    use super::*;
+
+    fn event(kind: MouseEventKind) -> MouseEvent {
+        MouseEvent { kind, column: 0, row: 0, modifiers: KeyModifiers::NONE }
+    }
+
+    #[test]
+    fn drag_release_outside_uses_last_child_position() {
+        let mut terminal = terminal::Terminal::new(10, 20);
+        terminal.process(b"\x1b[?1002;1006h");
+        let mut state = MouseState::default();
+        let screen = terminal.screen();
+
+        assert_eq!(state.route(&event(MouseEventKind::Down(MouseButton::Left)), Some((1, 2)), screen), Some(b"\x1b[<0;2;3M".to_vec()));
+        assert_eq!(state.route(&event(MouseEventKind::Drag(MouseButton::Left)), Some((4, 5)), screen), Some(b"\x1b[<32;5;6M".to_vec()));
+        assert_eq!(state.route(&event(MouseEventKind::Drag(MouseButton::Left)), None, screen), None);
+        assert_eq!(state.route(&event(MouseEventKind::Up(MouseButton::Left)), None, screen), Some(b"\x1b[<0;5;6m".to_vec()));
+        assert_eq!(state.route(&event(MouseEventKind::Up(MouseButton::Left)), Some((4, 5)), screen), None);
+    }
+
+    #[test]
+    fn press_outside_does_not_start_a_child_drag() {
+        let mut terminal = terminal::Terminal::new(10, 20);
+        terminal.process(b"\x1b[?1002;1006h");
+        let mut state = MouseState::default();
+        let screen = terminal.screen();
+
+        assert_eq!(state.route(&event(MouseEventKind::Down(MouseButton::Middle)), None, screen), None);
+        assert_eq!(state.route(&event(MouseEventKind::Drag(MouseButton::Middle)), Some((2, 3)), screen), None);
+        assert_eq!(state.route(&event(MouseEventKind::Up(MouseButton::Middle)), Some((2, 3)), screen), None);
+    }
+
+    #[test]
+    fn unmatched_left_events_do_not_release_a_held_right_button() {
+        let mut terminal = terminal::Terminal::new(10, 20);
+        terminal.process(b"\x1b[?1002;1006h");
+        let mut state = MouseState::default();
+        let screen = terminal.screen();
+
+        assert_eq!(state.route(&event(MouseEventKind::Down(MouseButton::Right)), Some((1, 2)), screen), Some(b"\x1b[<2;2;3M".to_vec()));
+        assert_eq!(state.route(&event(MouseEventKind::Drag(MouseButton::Left)), Some((2, 3)), screen), None);
+        assert_eq!(state.route(&event(MouseEventKind::Up(MouseButton::Left)), Some((2, 3)), screen), None);
+        assert_eq!(state.route(&event(MouseEventKind::Up(MouseButton::Right)), Some((2, 3)), screen), Some(b"\x1b[<2;3;4m".to_vec()));
+    }
+
+    #[test]
+    fn outside_left_click_does_not_release_another_held_button() {
+        let mut terminal = terminal::Terminal::new(10, 20);
+        terminal.process(b"\x1b[?1002;1006h");
+        let mut state = MouseState::default();
+        let screen = terminal.screen();
+
+        assert!(state.route(&event(MouseEventKind::Down(MouseButton::Middle)), Some((1, 2)), screen).is_some());
+        assert_eq!(state.route(&event(MouseEventKind::Down(MouseButton::Left)), None, screen), None);
+        assert_eq!(state.route(&event(MouseEventKind::Up(MouseButton::Left)), None, screen), None);
+        assert_eq!(state.route(&event(MouseEventKind::Up(MouseButton::Middle)), None, screen), Some(b"\x1b[<1;2;3m".to_vec()));
+    }
+
+    #[test]
+    fn unidentified_release_with_multiple_held_buttons_is_not_guessed() {
+        let mut terminal = terminal::Terminal::new(10, 20);
+        terminal.process(b"\x1b[?1000;1006h");
+        let mut state = MouseState::default();
+        let screen = terminal.screen();
+
+        assert!(state.route(&event(MouseEventKind::Down(MouseButton::Middle)), Some((1, 2)), screen).is_some());
+        assert!(state.route(&event(MouseEventKind::Down(MouseButton::Right)), Some((1, 2)), screen).is_some());
+        assert_eq!(state.route(&event(MouseEventKind::Up(MouseButton::Left)), Some((1, 2)), screen), None);
+        assert_eq!(state.route(&event(MouseEventKind::Up(MouseButton::Right)), Some((1, 2)), screen), Some(b"\x1b[<2;2;3m".to_vec()));
+        assert_eq!(state.route(&event(MouseEventKind::Up(MouseButton::Middle)), Some((1, 2)), screen), Some(b"\x1b[<1;2;3m".to_vec()));
+    }
+
+    #[test]
+    fn release_after_resize_is_clamped_to_child_screen() {
+        let mut terminal = terminal::Terminal::new(10, 20);
+        terminal.process(b"\x1b[?1000;1006h");
+        let mut state = MouseState::default();
+        state.route(&event(MouseEventKind::Down(MouseButton::Right)), Some((19, 9)), terminal.screen()).unwrap();
+        terminal.resize(5, 8);
+
+        assert_eq!(state.route(&event(MouseEventKind::Up(MouseButton::Right)), None, terminal.screen()), Some(b"\x1b[<2;8;5m".to_vec()));
+    }
+
+    #[test]
+    fn release_outside_legacy_coordinate_range_is_clamped() {
+        let mut terminal = terminal::Terminal::new(240, 240);
+        terminal.process(b"\x1b[?1000h");
+        let mut state = MouseState::default();
+        state.route(&event(MouseEventKind::Down(MouseButton::Left)), Some((0, 0)), terminal.screen()).unwrap();
+
+        assert_eq!(
+            state.route(&event(MouseEventKind::Up(MouseButton::Left)), Some((239, 239)), terminal.screen()),
+            Some(b"\x1b[M#\xff\xff".to_vec())
+        );
+    }
+
+    #[test]
+    fn x10_press_mode_does_not_track_releases() {
+        let mut terminal = terminal::Terminal::new(10, 20);
+        terminal.process(b"\x1b[?9;1006h");
+        let mut state = MouseState::default();
+
+        assert_eq!(state.route(&event(MouseEventKind::Down(MouseButton::Left)), Some((1, 2)), terminal.screen()), Some(b"\x1b[<0;2;3M".to_vec()));
+        assert_eq!(state.route(&event(MouseEventKind::Up(MouseButton::Left)), Some((1, 2)), terminal.screen()), None);
+    }
 }

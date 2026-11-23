@@ -214,23 +214,20 @@ pub fn render(
 ) {
     let area = f.area();
 
-    let grid_rect = if show_desktop {
+    let grid_rect = terminal_grid_rect(area, show_desktop);
+    if show_desktop {
         let border_stops =
             vec![Color::Rgb(255, 95, 135), Color::Rgb(135, 95, 255), Color::Rgb(0, 255, 255), Color::Rgb(135, 95, 255), Color::Rgb(255, 95, 135)];
         let corner_color = bottom_right_corner_color(area, &border_stops);
         f.render_widget(&GradientPanel { stops: border_stops }, area);
 
-        let inner = Rect::new(area.x + 1, area.y + 1, area.width.saturating_sub(2), area.height.saturating_sub(2));
-        let grid_rect = Rect::new(inner.x, inner.y, inner.width, inner.height.saturating_sub(1));
         let status_rect = Rect::new(area.x + 1, area.bottom() - 1, area.width.saturating_sub(2), 1);
 
         render_terminal_grid(f, grid_rect, screen);
         render_status_bar(f, status_rect, labels, active_idx, mode, sysinfo, corner_color, bg_active);
-        grid_rect
     } else {
-        render_terminal_grid(f, area, screen);
-        area
-    };
+        render_terminal_grid(f, grid_rect, screen);
+    }
 
     if scan.active() {
         render_scan_overlay(f, area, scan);
@@ -252,8 +249,37 @@ pub fn render(
     }
 }
 
-fn terminal_cursor_position(area: Rect, screen: &vt100::Screen) -> Option<(u16, u16)> {
+fn terminal_grid_rect(area: Rect, show_desktop: bool) -> Rect {
+    if show_desktop {
+        let inner = Rect::new(area.x.saturating_add(1), area.y.saturating_add(1), area.width.saturating_sub(2), area.height.saturating_sub(2));
+        Rect::new(inner.x, inner.y, inner.width, inner.height.saturating_sub(1))
+    } else {
+        area
+    }
+}
+
+fn visible_terminal_grid_rect(area: Rect, screen: &vt100::Screen) -> Rect {
     let (rows, cols) = screen.size();
+    Rect::new(area.x, area.y, area.width.min(cols), area.height.min(rows))
+}
+
+/// Map an outer terminal position to zero-based child (column, row) coordinates.
+///
+/// Positions outside the rendered child grid or covered by the scan overlay are
+/// rejected. The caller is responsible for handling modal windows.
+pub fn terminal_mouse_position(
+    area: Rect, screen: &vt100::Screen, show_desktop: bool, scan_active: bool, column: u16, row: u16,
+) -> Option<(u16, u16)> {
+    let grid = visible_terminal_grid_rect(terminal_grid_rect(area, show_desktop), screen);
+    let position = (column, row).into();
+    if !grid.contains(position) || (scan_active && scan_overlay_rect(area).is_some_and(|rect| rect.contains(position))) {
+        return None;
+    }
+    Some((column - grid.x, row - grid.y))
+}
+
+fn terminal_cursor_position(area: Rect, screen: &vt100::Screen) -> Option<(u16, u16)> {
+    let (_, cols) = screen.size();
     if screen.hide_cursor() || cols == 0 {
         return None;
     }
@@ -261,7 +287,8 @@ fn terminal_cursor_position(area: Rect, screen: &vt100::Screen) -> Option<(u16, 
     // vt100 keeps col == cols while autowrap is pending. The physical cursor
     // remains on the last cell until the next printable character wraps.
     let col = if col == cols { cols - 1 } else { col };
-    if row < area.height.min(rows) && col < area.width.min(cols) { Some((area.x + col, area.y + row)) } else { None }
+    let area = visible_terminal_grid_rect(area, screen);
+    if row < area.height && col < area.width { Some((area.x + col, area.y + row)) } else { None }
 }
 
 fn render_notice(f: &mut Frame, area: Rect, notice: &Notice) {
@@ -399,9 +426,9 @@ fn render_scan_overlay(f: &mut Frame, area: Rect, scan: &ScanState) {
 }
 
 fn render_terminal_grid(f: &mut Frame, area: Rect, screen: &vt100::Screen) {
-    let (rows, cols) = screen.size();
-    let max_rows = area.height.min(rows);
-    let max_cols = area.width.min(cols);
+    let area = visible_terminal_grid_rect(area, screen);
+    let max_rows = area.height;
+    let max_cols = area.width;
     let buf = f.buffer_mut();
 
     for row in 0..max_rows {

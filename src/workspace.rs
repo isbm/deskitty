@@ -253,13 +253,14 @@ impl Workspace {
         }
     }
 
-    /// Drain all PTYs (non-blocking reads) and feed bytes to their parsers.
+    /// Retry pending input and drain output from all PTYs without blocking.
     ///
     /// Returns `true` if any tab produced new output.
     pub fn poll_all(&mut self) -> io::Result<bool> {
         let mut dirty = false;
         for tab in &mut self.tabs {
             if let Some(ref mut pty) = tab.pty {
+                pty.flush()?;
                 let mut buf = [0u8; 4096];
                 while let Some(n) = pty.try_read(&mut buf)? {
                     tab.terminal.process(&buf[..n]);
