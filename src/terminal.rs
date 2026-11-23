@@ -66,6 +66,19 @@ impl Terminal {
         self.application_cursor_keys
     }
 
+    /// Encode a paste according to the child application's current terminal mode.
+    pub fn paste_bytes(&self, text: &str) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(text.len() + 12);
+        if self.parser.screen().bracketed_paste() {
+            bytes.extend_from_slice(b"\x1b[200~");
+            bytes.extend_from_slice(text.as_bytes());
+            bytes.extend_from_slice(b"\x1b[201~");
+        } else {
+            bytes.extend_from_slice(text.as_bytes());
+        }
+        bytes
+    }
+
     fn handle_cursor_mode(&mut self, bytes: &[u8]) {
         let mut sequence = std::mem::take(&mut self.cursor_mode_tail);
         sequence.extend_from_slice(bytes);

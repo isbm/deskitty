@@ -1,8 +1,8 @@
-use crate::compositor::{MenuItem, MenuOptions, MenuState, Mode, Notice, key_to_bytes, render};
+use crate::compositor::{MenuItem, MenuOptions, MenuState, Mode, Notice, key_to_bytes, render, terminal_mouse_position};
 use crate::scan::ScanState;
 use crate::terminal::Terminal;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::backend::CrosstermBackend;
+use ratatui::backend::{CrosstermBackend, TestBackend};
 use ratatui::layout::Rect;
 use ratatui::{TerminalOptions, Viewport};
 
@@ -208,5 +208,148 @@ fn clipped_cursor_is_not_moved_into_the_visible_grid() {
     for area in [Rect::new(0, 0, 10, 4), Rect::new(0, 0, 0, 4), Rect::new(0, 0, 10, 0)] {
         let host = draw_cursor(&terminal, false, &Mode::Normal, &ScanState::default(), area);
         assert!(host.screen().hide_cursor());
+    }
+}
+
+#[test]
+fn mouse_position_respects_desktop_and_fullscreen_edges_with_offsets() {
+    let terminal = Terminal::new(20, 30);
+    let area = Rect::new(7, 11, 10, 6);
+    for (desktop, points) in [
+        (false, vec![((7, 11), Some((0, 0))), ((16, 16), Some((9, 5))), ((8, 13), Some((1, 2)))]),
+        (true, vec![((8, 12), Some((0, 0))), ((15, 14), Some((7, 2))), ((10, 13), Some((2, 1)))]),
+    ] {
+        for ((column, row), expected) in points {
+            assert_eq!(terminal_mouse_position(area, terminal.screen(), desktop, false, column, row), expected);
+        }
+    }
+    for (column, row) in [(6, 11), (17, 11), (7, 10), (7, 17)] {
+        assert_eq!(terminal_mouse_position(area, terminal.screen(), false, false, column, row), None);
+    }
+    // Desktop frame, the reserved row above the status bar, and status bar.
+    for (column, row) in [(7, 12), (16, 12), (8, 11), (8, 15), (8, 16), (8, 17)] {
+        assert_eq!(terminal_mouse_position(area, terminal.screen(), true, false, column, row), None);
+    }
+}
+
+#[test]
+fn mouse_position_clips_to_child_screen_and_viewport() {
+    let area = Rect::new(2, 3, 10, 8);
+    let mut terminal = Terminal::new(3, 4);
+    for desktop in [false, true] {
+        let offset = u16::from(desktop);
+        let (x, y) = (area.x + offset, area.y + offset);
+        assert_eq!(terminal_mouse_position(area, terminal.screen(), desktop, false, x + 3, y + 2), Some((3, 2)));
+        assert_eq!(terminal_mouse_position(area, terminal.screen(), desktop, false, x + 4, y + 2), None);
+        assert_eq!(terminal_mouse_position(area, terminal.screen(), desktop, false, x + 3, y + 3), None);
+    }
+
+    terminal.resize(20, 30);
+    assert_eq!(terminal_mouse_position(area, terminal.screen(), false, false, 11, 10), Some((9, 7)));
+    assert_eq!(terminal_mouse_position(area, terminal.screen(), true, false, 10, 8), Some((7, 4)));
+    assert_eq!(terminal_mouse_position(area, terminal.screen(), true, false, 11, 8), None);
+    assert_eq!(terminal_mouse_position(area, terminal.screen(), true, false, 10, 9), None);
+
+    let empty_columns = Terminal::new(3, 0);
+    for desktop in [false, true] {
+        assert_eq!(terminal_mouse_position(area, empty_columns.screen(), desktop, false, 3, 4), None);
+    }
+}
+
+#[test]
+fn mouse_position_excludes_only_a_visible_scan_overlay() {
+    let terminal = Terminal::new(30, 60);
+    let area = Rect::new(5, 7, 40, 16);
+    // The overlay is [6, 41) x [8, 18), including its border.
+    for desktop in [false, true] {
+        for (column, row) in [(6, 8), (40, 8), (6, 17), (40, 17)] {
+            assert!(terminal_mouse_position(area, terminal.screen(), desktop, false, column, row).is_some());
+            assert_eq!(terminal_mouse_position(area, terminal.screen(), desktop, true, column, row), None);
+        }
+        for (column, row) in [(41, 8), (6, 18)] {
+            assert!(terminal_mouse_position(area, terminal.screen(), desktop, true, column, row).is_some());
+        }
+    }
+
+    // At these sizes the scan is active but no overlay is drawn.
+    for area in [Rect::new(5, 7, 14, 8), Rect::new(5, 7, 20, 3)] {
+        assert_eq!(terminal_mouse_position(area, terminal.screen(), false, true, 6, 8), Some((1, 1)));
+    }
+    // The smallest drawable overlay is 10 columns by 2 rows.
+    let area = Rect::new(5, 7, 15, 4);
+    assert_eq!(terminal_mouse_position(area, terminal.screen(), false, true, 6, 8), None);
+    assert_eq!(terminal_mouse_position(area, terminal.screen(), false, true, 15, 9), None);
+    assert_eq!(terminal_mouse_position(area, terminal.screen(), false, true, 16, 9), Some((11, 2)));
+    assert_eq!(terminal_mouse_position(area, terminal.screen(), false, true, 6, 10), Some((1, 3)));
+
+    // Larger areas use the overlay's maximum 50-column, 10-row dimensions.
+    let terminal = Terminal::new(30, 90);
+    let area = Rect::new(10, 20, 80, 23);
+    for desktop in [false, true] {
+        for (column, row) in [(36, 21), (85, 30)] {
+            assert_eq!(terminal_mouse_position(area, terminal.screen(), desktop, true, column, row), None);
+        }
+        for (column, row) in [(35, 21), (86, 21), (36, 31)] {
+            assert!(terminal_mouse_position(area, terminal.screen(), desktop, true, column, row).is_some());
+        }
+    }
+}
+
+#[test]
+fn mouse_position_handles_empty_and_tiny_areas() {
+    let terminal = Terminal::new(10, 10);
+    for area in [Rect::new(5, 7, 0, 0), Rect::new(5, 7, 0, 5), Rect::new(5, 7, 5, 0)] {
+        for desktop in [false, true] {
+            assert_eq!(terminal_mouse_position(area, terminal.screen(), desktop, true, 5, 7), None);
+        }
+    }
+    for area in [Rect::new(5, 7, 2, 8), Rect::new(5, 7, 8, 3), Rect::new(5, 7, 1, 1)] {
+        for row in area.top()..area.bottom() {
+            for column in area.left()..area.right() {
+                assert_eq!(terminal_mouse_position(area, terminal.screen(), true, false, column, row), None);
+            }
+        }
+    }
+    let area = Rect::new(5, 7, 3, 4);
+    assert_eq!(terminal_mouse_position(area, terminal.screen(), true, false, 6, 8), Some((0, 0)));
+    assert_eq!(terminal_mouse_position(area, terminal.screen(), true, false, 6, 9), None);
+    let area = Rect::new(5, 7, 1, 1);
+    assert_eq!(terminal_mouse_position(area, terminal.screen(), false, false, 5, 7), Some((0, 0)));
+    let area = Rect::new(u16::MAX, u16::MAX, 0, 0);
+    assert_eq!(terminal_mouse_position(area, terminal.screen(), true, true, u16::MAX, u16::MAX), None);
+    let area = Rect::new(u16::MAX - 5, u16::MAX - 5, 5, 5);
+    assert_eq!(terminal_mouse_position(area, terminal.screen(), true, false, u16::MAX - 2, u16::MAX - 3), Some((2, 1)));
+    assert_eq!(terminal_mouse_position(area, terminal.screen(), true, false, u16::MAX, u16::MAX), None);
+}
+
+#[test]
+fn mouse_position_matches_rendered_grid_and_scan_overlay() {
+    let area = Rect::new(4, 3, 22, 10);
+    let mut child = Terminal::new(5, 7);
+    for row in 1..=5 {
+        child.process(format!("\x1b[{row};1HXXXXXXX").as_bytes());
+    }
+    let events: crate::events::EventsConfig = serde_yaml::from_str("on_text:\n  input:\n    content: foobar\n").unwrap();
+    let mut active_scan = ScanState::default();
+    active_scan.update(&events.on_text, &[], child.screen(), &crate::events::EventRun::default(), &crate::events::DisappearRun::default());
+    assert!(active_scan.active());
+    let inactive_scan = ScanState::default();
+    for desktop in [false, true] {
+        for scan in [&inactive_scan, &active_scan] {
+            let backend = TestBackend::new(30, 20);
+            let mut renderer = ratatui::Terminal::with_options(backend, TerminalOptions { viewport: Viewport::Fixed(area) }).unwrap();
+            renderer
+                .draw(|frame| {
+                    render(frame, child.screen(), &[], 0, &Mode::Normal, None, false, desktop, scan);
+                    for row in area.top()..area.bottom() {
+                        for column in area.left()..area.right() {
+                            let drawn = frame.buffer_mut().cell((column, row)).unwrap().symbol() == "X";
+                            let hit = terminal_mouse_position(area, child.screen(), desktop, scan.active(), column, row);
+                            assert_eq!(hit.is_some(), drawn, "desktop={desktop} scan={} at ({column}, {row})", scan.active());
+                        }
+                    }
+                })
+                .unwrap();
+        }
     }
 }
